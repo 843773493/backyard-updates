@@ -4,8 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag containing windows-x64-insiders-feed.tar
+        description: Versioned Windows component Release
         required: true
+        type: string
+      bridge_tag:
+        description: Frozen legacy Release to serve during the transition
+        required: false
         type: string
 
 permissions:
@@ -25,22 +29,84 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Prepare signed feed
+      - name: Prepare signed channel indexes
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
+          BRIDGE_TAG: ${{ inputs.bridge_tag }}
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-insiders$ ]]
-          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern windows-x64-insiders-feed.tar
-          mkdir feed
-          tar -xf windows-x64-insiders-feed.tar -C feed
-          test -s feed/channels/windows-x64/insiders.json
+          export LC_ALL=C
+          index=channels/windows-x64/insiders.json
+          index_asset=channels--windows-x64--insiders.json
+          base=https://843773493.github.io/backyard-updates/
+          prepare_release() {
+            local tag=$1 directory=$2 version manifest_sha manifest_path asset receipt payload digests
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-insiders$ ]]
+            version=${tag#v}
+            version=${version%-insiders}
+            mkdir -p "$directory"
+            receipt="$directory/release.json"
+            payload="$directory/index.json"
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$receipt"
+            jq -e '(.draft | not) and .prerelease' "$receipt"
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$index_asset" --output "$directory/$index_asset"
+            jq -er .payload "$directory/$index_asset" | base64 -d > "$payload"
+            manifest_sha=$(jq -er --arg version "$version" '
+              select(.target == "windows-x64" and .channel == "insiders" and .version == $version)
+              | .manifest_sha256 | select(test("^[a-f0-9]{64}$"))
+            ' "$payload")
+            test "$(date -d "$(jq -er .expires_at "$payload")" +%s)" -gt "$(date +%s)"
+            manifest_path="manifests/windows-x64/$version/$manifest_sha.json"
+            asset=${manifest_path//\//--}
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --output "$directory/manifest.json"
+            printf '%s  %s\n' "$manifest_sha" "$directory/manifest.json" | sha256sum -c
+            jq -er .payload "$directory/manifest.json" | base64 -d > "$directory/manifest-payload.json"
+            digests=$(jq -er '.components[] | .archive_sha256 | select(test("^[a-f0-9]{64}$"))' "$directory/manifest-payload.json")
+            while IFS= read -r digest; do
+              jq -e --arg name "components--$digest.tar.gz" --arg digest "sha256:$digest" '
+                any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)
+              ' "$receipt" > /dev/null
+            done <<< "$digests"
+            printf '%s\n' "$manifest_path" > "$directory/manifest-path"
+            printf '%s\n' "$digests" > "$directory/component-digests"
+          }
+
+          prepare_release "$RELEASE_TAG" next
+          current_status=$(curl --silent --show-error --max-time 20 --output current.json --write-out '%{http_code}' "${base}updates/$index")
+          case "$current_status" in
+            200)
+              jq -er .payload current.json | base64 -d > current-payload.json
+              current_sequence=$(jq -er .sequence current-payload.json)
+              next_sequence=$(jq -er .sequence next/index.json)
+              if ! cmp -s current.json "next/$index_asset"; then
+                test "$next_sequence" -gt "$current_sequence"
+              fi
+              ;;
+            404) ;;
+            *) echo "Cannot read live channel (HTTP $current_status)" >&2; exit 1 ;;
+          esac
+          install -D "next/$index_asset" "feed/updates/$index"
+
+          if [[ -n "$BRIDGE_TAG" ]]; then
+            prepare_release "$BRIDGE_TAG" bridge
+            install -D "bridge/$index_asset" "feed/$index"
+            install -D bridge/manifest.json "feed/$(cat bridge/manifest-path)"
+            patterns=()
+            while IFS= read -r digest; do patterns+=(--pattern "components--$digest.tar.gz"); done < bridge/component-digests
+            gh release download "$BRIDGE_TAG" --repo "$GITHUB_REPOSITORY" "${patterns[@]}" --dir bridge/archives
+            while IFS= read -r digest; do
+              archive="bridge/archives/components--$digest.tar.gz"
+              printf '%s  %s\n' "$digest" "$archive" | sha256sum -c
+              install -D "$archive" "feed/components/$digest.tar.gz"
+            done < bridge/component-digests
+          fi
+
           cat > feed/index.html <<'HTML'
           <!doctype html>
           <html lang="en"><meta charset="utf-8"><title>Backyard Insiders updates</title>
           <p>Backyard Insiders update source for Windows x64.</p>
-          <p><a href="channels/windows-x64/insiders.json">Signed channel index</a></p>
+          <p><a href="updates/channels/windows-x64/insiders.json">Signed channel index</a></p>
           </html>
           HTML
       - uses: actions/upload-pages-artifact@v4
