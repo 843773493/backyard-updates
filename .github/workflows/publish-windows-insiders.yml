@@ -1,0 +1,50 @@
+name: Publish Windows Insiders update feed
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag containing windows-x64-insiders-feed.tar
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: windows-insiders-pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Prepare signed feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-insiders$ ]]
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern windows-x64-insiders-feed.tar
+          mkdir feed
+          tar -xf windows-x64-insiders-feed.tar -C feed
+          test -s feed/channels/windows-x64/insiders.json
+          cat > feed/index.html <<'HTML'
+          <!doctype html>
+          <html lang="en"><meta charset="utf-8"><title>Backyard Insiders updates</title>
+          <p>Backyard Insiders update source for Windows x64.</p>
+          <p><a href="channels/windows-x64/insiders.json">Signed channel index</a></p>
+          </html>
+          HTML
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: feed
+      - id: deployment
+        uses: actions/deploy-pages@v4
