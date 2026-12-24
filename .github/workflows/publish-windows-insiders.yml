@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       bridge_tag:
-        description: Frozen legacy Insiders Release to serve during the transition
+        description: Fixed Insiders Release for both legacy paths (only advances the sequence)
         required: false
         type: string
       channel:
@@ -46,6 +46,7 @@ jobs:
           export LC_ALL=C
           stable_index=channels/windows-x64/stable.json
           insiders_index=channels/windows-x64/insiders.json
+          old_insiders_index=channels/insiders.json
           base=https://843773493.github.io/backyard-updates/
 
           read_live() {
@@ -126,6 +127,7 @@ jobs:
           fi
 
           read_live "$insiders_index" legacy.json
+          read_live "$old_insiders_index" old-legacy.json
           if [[ -z "$BRIDGE_TAG" && -f legacy.json ]]; then
             legacy_expiry=$(decode legacy.json | jq -er .expires_at)
             if [[ "$(date -d "$legacy_expiry" +%s)" -gt "$(date +%s)" ]]; then
@@ -134,10 +136,18 @@ jobs:
           fi
           if [[ -n "$BRIDGE_TAG" ]]; then
             prepare_release insiders "$BRIDGE_TAG" bridge
-            if [[ -f legacy.json ]]; then
-              cmp legacy.json bridge/index.signed.json
-            fi
+            for previous in legacy.json old-legacy.json; do
+              if [[ -f "$previous" ]] && ! cmp -s "$previous" bridge/index.signed.json; then
+                previous_sequence=$(decode "$previous" | jq -er .sequence)
+                bridge_sequence=$(jq -er .sequence bridge/index.json)
+                if [[ "$bridge_sequence" -le "$previous_sequence" ]]; then
+                  echo "Legacy Insiders index must preserve bytes or advance its sequence" >&2
+                  exit 1
+                fi
+              fi
+            done
             install -D bridge/index.signed.json "feed/$insiders_index"
+            install -D bridge/index.signed.json "feed/$old_insiders_index"
             install -D bridge/manifest.json "feed/$(cat bridge/manifest-path)"
             patterns=()
             while IFS= read -r digest; do patterns+=(--pattern "components--$digest.tar.gz"); done < bridge/component-digests
