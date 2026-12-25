@@ -48,6 +48,7 @@ jobs:
           insiders_index=channels/windows-x64/insiders.json
           old_insiders_index=channels/insiders.json
           base=https://843773493.github.io/backyard-updates/
+          product_repository=843773493/backyard
 
           read_live() {
             local object=$1 output=$2 status
@@ -66,14 +67,13 @@ jobs:
 
           prepare_release() {
             local channel=$1 tag=$2 directory=$3 repository index_asset prerelease version manifest_sha manifest_path asset
+            repository=$GITHUB_REPOSITORY
             if [[ "$channel" == stable ]]; then
-              repository=843773493/backyard
               index_asset=channels--stable.json
               prerelease=false
               [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-              [[ "$(gh api "repos/$repository/releases/latest" --jq .tag_name)" == "$tag" ]]
+              [[ "$(gh api "repos/$product_repository/releases/latest" --jq .tag_name)" == "$tag" ]]
             else
-              repository=$GITHUB_REPOSITORY
               index_asset=channels--windows-x64--insiders.json
               prerelease=true
               [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-insiders$ ]]
@@ -114,6 +114,19 @@ jobs:
             *) exit 2 ;;
           esac
           prepare_release "$CHANNEL" "$RELEASE_TAG" next
+          version="${RELEASE_TAG#v}"
+          version="${version%-insiders}"
+          if [[ "$CHANNEL" == insiders ]]; then
+            installer="backyard-insiders-desktop-windows-x64-$version-setup.exe"
+          else
+            installer="backyard-desktop-windows-x64-$version-setup.exe"
+          fi
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$installer.sha256" --output next/installer.sha256
+          read -r digest name < next/installer.sha256
+          [[ "$digest" =~ ^[a-f0-9]{64}$ && "$name" == "$installer" ]]
+          gh api "repos/$product_repository/releases/tags/$RELEASE_TAG" | jq -e --arg name "$installer" --arg digest "sha256:$digest" '
+            (.draft | not) and any(.assets[]; .name == $name and .digest == $digest and .state == "uploaded")
+          ' >/dev/null
           read_live "updates/$index" current.json
           if [[ -f current.json ]] && ! cmp -s current.json next/index.signed.json; then
             current_sequence=$(decode current.json | jq -er .sequence)
