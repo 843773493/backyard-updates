@@ -19,6 +19,7 @@ on:
         options: [stable, insiders]
 
 permissions:
+  actions: read
   contents: read
   pages: write
   id-token: write
@@ -182,8 +183,27 @@ jobs:
               printf '<p><a href="updates/%s">%s</a></p>\n' "$entry" "$(basename "$entry" .json)" >> feed/index.html
             fi
           done
-      - uses: actions/upload-pages-artifact@v4
+      - id: upload
+        uses: actions/upload-pages-artifact@v4
         with:
           path: feed
+      - name: Wait for the uploaded Pages artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAGES_ARTIFACT_ID: ${{ steps.upload.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          # 给 GitHub 的部署产物列表留出上传后的同步时间。
+          for attempt in {1..12}; do
+            sleep 5
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=github-pages" |
+              jq -e --arg id "$PAGES_ARTIFACT_ID" \
+                'any(.artifacts[]; (.id | tostring) == $id and .expired == false)' >/dev/null; then
+              sleep 10
+              exit 0
+            fi
+          done
+          echo "The uploaded Pages artifact did not become visible" >&2
+          exit 1
       - id: deployment
         uses: actions/deploy-pages@v4
